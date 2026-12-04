@@ -1,4 +1,4 @@
-"""Accounts: Google sign-in, unique usernames, signed-in devices, and deleting an account.
+"""Accounts: Google sign-in, guests, unique usernames, signed-in devices, and deleting an account.
 
 Each signed-in device holds a random token in a cookie; only its hash is stored, so a player can be
 signed in on several devices at once.
@@ -9,13 +9,16 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+from datetime import timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from .db import LoginSession, Player, PushSubscription
+from .db import Game, GamePlayer, LoginSession, Move, Player, PushSubscription, utcnow
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,20}$")
+GUEST_NAME = "Guest"  # never stored in name_key, so it doesn't take anyone's username
+GUEST_DAYS = 30  # guests idle this long are deleted, with their games
 
 
 class AccountError(Exception):
@@ -83,6 +86,66 @@ def delete_account(db: Session, player: Player) -> None:
     db.execute(delete(LoginSession).where(LoginSession.player_id == player.id))
     db.execute(delete(PushSubscription).where(PushSubscription.player_id == player.id))
     db.commit()
+
+
+# ---------- guests ----------
+# A guest has no Google account and plays solo games only, always with the family-friendly
+# dictionary. Signing in with Google later moves their games to the account.
+
+
+def create_guest(db: Session) -> Player:
+    player = Player(is_guest=True, name=GUEST_NAME, allow_profanity=False)
+    db.add(player)
+    db.commit()
+    return player
+
+
+def merge_guest_into(db: Session, guest: Player, account: Player) -> None:
+    """Hand a guest's games to the account they just signed in with, then remove the guest."""
+    if not guest.is_guest or guest.id == account.id:
+        return
+    db.execute(update(GamePlayer).where(GamePlayer.player_id == guest.id).values(player_id=account.id))
+    _delete_players(db, [guest.id], with_games=False)
+    db.commit()
+    db.expire_all()
+
+
+def delete_guest(db: Session, guest: Player) -> None:
+    """Leaving guest mode: nothing can sign back in to a guest, so remove it and its games."""
+    _delete_players(db, [guest.id], with_games=True)
+    db.commit()
+
+
+def purge_stale_guests(db: Session, days: int = GUEST_DAYS) -> int:
+    """Delete guests with no game activity for `days` days. Returns how many were removed."""
+    cutoff = utcnow() - timedelta(days=days)
+    last_played = (
+        select(GamePlayer.player_id, func.max(Game.updated_at).label("last"))
+        .join(Game, Game.id == GamePlayer.game_id)
+        .group_by(GamePlayer.player_id)
+        .subquery()
+    )
+    ids = list(db.scalars(
+        select(Player.id)
+        .outerjoin(last_played, last_played.c.player_id == Player.id)
+        .where(Player.is_guest.is_(True), func.coalesce(last_played.c.last, Player.created_at) < cutoff)
+    ))
+    if ids:
+        _delete_players(db, ids, with_games=True)
+        db.commit()
+    return len(ids)
+
+
+def _delete_players(db: Session, ids: list[int], with_games: bool) -> None:
+    if with_games:  # guests only ever sit in their own solo games
+        games = select(GamePlayer.game_id).where(GamePlayer.player_id.in_(ids))
+        db.execute(delete(Move).where(Move.game_id.in_(games)))
+        game_ids = list(db.scalars(games))
+        db.execute(delete(GamePlayer).where(GamePlayer.game_id.in_(game_ids)))
+        db.execute(delete(Game).where(Game.id.in_(game_ids)))
+    db.execute(delete(LoginSession).where(LoginSession.player_id.in_(ids)))
+    db.execute(delete(PushSubscription).where(PushSubscription.player_id.in_(ids)))
+    db.execute(delete(Player).where(Player.id.in_(ids)))
 
 
 # ---------- signed-in devices ----------

@@ -6,6 +6,7 @@ online with a friend: you add a word, they add the next, and you climb the ladde
 - 4, 5 or 6 letter words, with easy, medium and hard puzzles suggested by the game, or your own start and end words
 - Online co-op by invite link, live when you're both in the game, turn by turn when you're not
 - "Your turn" notifications on your phone, plus a reminder if a turn waits 24 hours
+- Play solo as a guest without signing in; Daily, Team, Compete and leaderboards need a Google account
 - Installable to the home screen (PWA)
 
 **Live:** https://wordladder-ys5c.onrender.com
@@ -22,7 +23,7 @@ uv run uvicorn wordladder.main:app --reload --port 8000
 ```
 
 Open http://localhost:8000. To try two-player on one computer, use a normal window and a private
-window (each one is a separate guest player).
+window, signed in as a different account in each.
 
 To play from your phone on the same Wi-Fi, run with `--host 0.0.0.0` and open
 `http://<your-mac's-ip>:8000`. Installing to the home screen needs HTTPS, which you get once it's

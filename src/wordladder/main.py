@@ -7,6 +7,8 @@ import json
 import os
 import logging
 import secrets
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
@@ -27,6 +29,9 @@ STATIC = Path(__file__).parent / "static"
 COOKIE = "wl_token"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 5
 KEEP_AWAKE_SECONDS = 10 * 60  # Render's free plan sleeps after 15 minutes without visitors
+GUEST_CLEANUP_SECONDS = 6 * 60 * 60
+GUEST_LIMIT, GUEST_WINDOW = 20, 60 * 60  # new guests per address per hour
+SIGN_IN_FOR_THIS = "Sign in with Google to play with friends, the daily ladder and leaderboards."
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +47,19 @@ async def keep_awake(url: str) -> None:
                 log.warning("Keep-awake ping failed")
 
 
+async def guest_cleanup_loop() -> None:
+    """Delete guests nobody has played as for a while, so the free database stays small."""
+    while True:
+        try:
+            with SessionLocal() as db:
+                removed = await asyncio.to_thread(accounts.purge_stale_guests, db)
+            if removed:
+                log.info("Removed %d idle guests", removed)
+        except Exception:
+            log.exception("Guest cleanup failed")
+        await asyncio.sleep(GUEST_CLEANUP_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -49,7 +67,7 @@ async def lifespan(app: FastAPI):
         engine.graph(n)
         engine.graph(n, allow_profanity=True)
     push.vapid()
-    tasks = [asyncio.create_task(push.reminder_loop())]
+    tasks = [asyncio.create_task(push.reminder_loop()), asyncio.create_task(guest_cleanup_loop())]
     if url := os.environ.get("RENDER_EXTERNAL_URL"):  # set automatically on Render
         tasks.append(asyncio.create_task(keep_awake(url.rstrip("/"))))
     yield
@@ -89,6 +107,16 @@ def current_player(request: Request, db: DB) -> Player:
 
 
 Me = Annotated[Player, Depends(current_player)]
+
+
+def current_member(player: Me) -> Player:
+    """Signed in with Google: guests can't use anything that involves other players."""
+    if player.is_guest:
+        raise HTTPException(403, SIGN_IN_FOR_THIS)
+    return player
+
+
+Member = Annotated[Player, Depends(current_member)]
 
 
 @app.exception_handler(accounts.AccountError)
@@ -138,6 +166,9 @@ def google_callback(request: Request, db: DB, code: str | None = None, state: st
 
 
 def _signed_in(request: Request, db: Session, player: Player, name_hint: str | None, next_path: str):
+    previous = _player_from_token(db, request.cookies.get(COOKIE))
+    if previous is not None and previous.is_guest:  # keep the guest's solo games
+        accounts.merge_guest_into(db, previous, player)
     response = RedirectResponse(_safe_next(next_path), status_code=302)
     _cookie(response, request, COOKIE, accounts.start_session(db, player), COOKIE_MAX_AGE)
     response.delete_cookie(OAUTH_COOKIE)
@@ -159,10 +190,7 @@ def me(request: Request, db: DB):
     player = _player_from_token(db, request.cookies.get(COOKIE))
     if player is None:
         raise HTTPException(401, "Sign in to play.")
-    out = {
-        "id": player.id, "name": player.name, "email": player.email, "needs_username": not player.name,
-        "allow_profanity": bool(player.allow_profanity),
-    }
+    out = _me_out(player)
     if not player.name:
         out["suggestion"] = accounts.suggest_username(db, request.cookies.get(HINT_COOKIE))
     return out
@@ -177,13 +205,43 @@ def choose_username(body: UsernameIn, request: Request, db: DB):
     player = _player_from_token(db, request.cookies.get(COOKIE))
     if player is None:
         raise HTTPException(401, "Sign in to play.")
+    if player.is_guest:
+        raise HTTPException(403, SIGN_IN_FOR_THIS)
     if player.name:
         raise HTTPException(400, "You already have a username.")
     accounts.set_username(db, player, body.username)
+    return _me_out(player)
+
+
+def _me_out(player: Player) -> dict:
     return {
-        "id": player.id, "name": player.name, "email": player.email, "needs_username": False,
-        "allow_profanity": bool(player.allow_profanity),
+        "id": player.id, "name": player.name, "email": player.email, "needs_username": not player.name,
+        "allow_profanity": bool(player.allow_profanity), "is_guest": bool(player.is_guest),
     }
+
+
+_guest_starts: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")  # Render's proxy puts the visitor first
+    return forwarded.split(",")[0].strip() or (request.client.host if request.client else "?")
+
+
+@app.post("/api/guest")
+def play_as_guest(request: Request, response: Response, db: DB):
+    """Start playing solo without a Google account."""
+    player = _player_from_token(db, request.cookies.get(COOKIE))
+    if player is None:
+        now, starts = time.monotonic(), _guest_starts[_client_ip(request)]
+        while starts and now - starts[0] > GUEST_WINDOW:
+            starts.popleft()
+        if len(starts) >= GUEST_LIMIT:
+            raise HTTPException(429, "Too many guest games from here. Sign in with Google, or try again later.")
+        starts.append(now)
+        player = accounts.create_guest(db)
+        _cookie(response, request, COOKIE, accounts.start_session(db, player), COOKIE_MAX_AGE)
+    return _me_out(player)
 
 
 class ProfanityIn(BaseModel):
@@ -191,7 +249,7 @@ class ProfanityIn(BaseModel):
 
 
 @app.post("/api/account/profanity")
-def set_profanity(body: ProfanityIn, player: Me, db: DB):
+def set_profanity(body: ProfanityIn, player: Member, db: DB):
     player.allow_profanity = body.allow
     db.commit()
     return {"allow_profanity": body.allow}
@@ -199,7 +257,11 @@ def set_profanity(body: ProfanityIn, player: Me, db: DB):
 
 @app.post("/api/logout")
 def log_out(request: Request, response: Response, db: DB):
-    accounts.end_session(db, request.cookies.get(COOKIE))
+    player = _player_from_token(db, request.cookies.get(COOKIE))
+    if player is not None and player.is_guest:  # a guest can't sign back in, so leaving deletes it
+        accounts.delete_guest(db, player)
+    else:
+        accounts.end_session(db, request.cookies.get(COOKIE))
     response.delete_cookie(COOKIE)
     return {"ok": True}
 
@@ -209,7 +271,10 @@ def delete_account(request: Request, response: Response, db: DB):
     player = _player_from_token(db, request.cookies.get(COOKIE))
     if player is None:
         raise HTTPException(401, "Sign in to play.")
-    accounts.delete_account(db, player)
+    if player.is_guest:
+        accounts.delete_guest(db, player)
+    else:
+        accounts.delete_account(db, player)
     response.delete_cookie(COOKIE)
     return {"ok": True}
 
@@ -217,13 +282,19 @@ def delete_account(request: Request, response: Response, db: DB):
 # ---------- puzzles ----------
 
 
+def _allow_profanity(player: Player | None, asked: bool | None) -> bool:
+    """The page can ask for either dictionary; guests always get the family-friendly one."""
+    if player is not None and player.is_guest:
+        return False
+    return asked if asked is not None else bool(player and player.allow_profanity)
+
+
 @app.get("/api/suggest")
 def suggest(request: Request, db: DB, length: int = 5, difficulty: str = "medium",
             profanity: bool | None = None):
     if length not in engine.LENGTHS or difficulty not in engine.DIFFICULTIES:
         raise HTTPException(400, "Pick 4, 5 or 6 letters and easy, medium or hard.")
-    player = _player_from_token(db, request.cookies.get(COOKIE))
-    allow = profanity if profanity is not None else bool(player and player.allow_profanity)
+    allow = _allow_profanity(_player_from_token(db, request.cookies.get(COOKIE)), profanity)
     p = engine.graph(length, allow).suggest(difficulty)
     return {"start": p.start, "end": p.end, "par": p.par}
 
@@ -239,8 +310,7 @@ class PuzzleIn(BaseModel):
 def check_puzzle(body: PuzzleIn, request: Request, db: DB):
     if body.length not in engine.LENGTHS:
         raise HTTPException(400, "Word length must be 4, 5 or 6.")
-    player = _player_from_token(db, request.cookies.get(COOKIE))
-    allow = body.profanity if body.profanity is not None else bool(player and player.allow_profanity)
+    allow = _allow_profanity(_player_from_token(db, request.cookies.get(COOKIE)), body.profanity)
     return {"par": rules.check_puzzle(body.length, body.start, body.end, allow)}
 
 
@@ -274,6 +344,8 @@ class NewGameIn(BaseModel):
 
 @app.post("/api/games")
 def new_game(body: NewGameIn, player: Me, db: DB):
+    if player.is_guest and body.mode != "solo":
+        raise HTTPException(403, SIGN_IN_FOR_THIS)
     game = rules.create_game(
         db, player, body.mode, body.length, body.difficulty, body.start, body.end,
         allow_profanity=bool(player.allow_profanity),
@@ -324,13 +396,16 @@ def invite(code: str, db: DB):
 @app.get("/api/games/{code}")
 def get_game(code: str, player: Me, db: DB):
     game = _load(db, code)
-    if rules.seat_of(game, player) is None and not (game.status == "waiting" and game.mode != "solo"):
-        raise HTTPException(403, "This game is between two other players.")
+    if rules.seat_of(game, player) is None:
+        if player.is_guest:
+            raise HTTPException(403, SIGN_IN_FOR_THIS)
+        if not (game.status == "waiting" and game.mode != "solo"):
+            raise HTTPException(403, "This game is between two other players.")
     return _view(game, player)
 
 
 @app.post("/api/games/{code}/join")
-async def join(code: str, player: Me, db: DB, bg: BackgroundTasks):
+async def join(code: str, player: Member, db: DB, bg: BackgroundTasks):
     game = _load(db, code)
     rules.join_game(db, game, player)
     await hub.send_state(game)
@@ -352,7 +427,7 @@ async def move(code: str, body: MoveIn, player: Me, db: DB, bg: BackgroundTasks)
 
 
 @app.post("/api/games/{code}/start")
-async def start(code: str, player: Me, db: DB):
+async def start(code: str, player: Member, db: DB):
     game = _load(db, code)
     rules.start_race(db, game, player)
     await hub.send_state(game)
@@ -392,6 +467,8 @@ class AgainIn(BaseModel):
 @app.post("/api/games/{code}/again")
 async def again(code: str, body: AgainIn, player: Me, db: DB, bg: BackgroundTasks):
     old = _load(db, code)
+    if player.is_guest and old.mode != "solo":
+        raise HTTPException(403, SIGN_IN_FOR_THIS)
     new = rules.play_again(
         db, old, player, body.length or old.length, body.difficulty or old.difficulty or "medium"
     )
@@ -404,27 +481,32 @@ async def again(code: str, body: AgainIn, player: Me, db: DB, bg: BackgroundTask
 
 
 @app.get("/api/daily")
-def daily_overview(player: Me, db: DB):
+def daily_overview(player: Member, db: DB):
     return daily.overview(db, player)
 
 
 @app.post("/api/daily")
-def daily_open(player: Me, db: DB):
+def daily_open(player: Member, db: DB):
     return _view(daily.open_daily(db, player), player)
+
+
+def _member_or_none(db: Session, request: Request) -> Player | None:
+    player = _player_from_token(db, request.cookies.get(COOKIE))
+    return None if player is None or player.is_guest else player
 
 
 @app.get("/api/leaderboard/today")
 def leaderboard_today(request: Request, db: DB):
-    return daily.day_board(db, _player_from_token(db, request.cookies.get(COOKIE)))
+    return daily.day_board(db, _member_or_none(db, request))
 
 
 @app.get("/api/leaderboard/week")
 def leaderboard_week(request: Request, db: DB):
-    return daily.week_board(db, _player_from_token(db, request.cookies.get(COOKIE)))
+    return daily.week_board(db, _member_or_none(db, request))
 
 
 @app.get("/api/leaderboard/friends")
-def leaderboard_friends(player: Me, db: DB):
+def leaderboard_friends(player: Member, db: DB):
     return daily.friends_board(db, player)
 
 
@@ -447,7 +529,7 @@ class SubscriptionIn(BaseModel):
 
 
 @app.post("/api/push/subscribe")
-def push_subscribe(body: SubscriptionIn, player: Me, db: DB):
+def push_subscribe(body: SubscriptionIn, player: Member, db: DB):
     if not body.endpoint.startswith("https://"):
         raise HTTPException(400, "That isn't a push subscription.")
     sub = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == body.endpoint))
@@ -465,7 +547,7 @@ class EndpointIn(BaseModel):
 
 
 @app.post("/api/push/unsubscribe")
-def push_unsubscribe(body: EndpointIn, player: Me, db: DB):
+def push_unsubscribe(body: EndpointIn, player: Member, db: DB):
     sub = db.scalar(select(PushSubscription).where(
         PushSubscription.endpoint == body.endpoint, PushSubscription.player_id == player.id
     ))
@@ -476,7 +558,7 @@ def push_unsubscribe(body: EndpointIn, player: Me, db: DB):
 
 
 @app.post("/api/push/test")
-async def push_test(player: Me, db: DB):
+async def push_test(player: Member, db: DB):
     """Sends a test notification to all of this player's devices and says what happened."""
     devices = len(db.scalars(select(PushSubscription.id).where(PushSubscription.player_id == player.id)).all())
     problems: list[str] = []

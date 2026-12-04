@@ -108,6 +108,7 @@ function keyBytes(b64) {
 
 // Once permission is granted, makes sure this device is subscribed and linked to the current player.
 async function syncPush() {
+  if (state.me?.is_guest) return "guest";  // notifications are about friends' turns
   const status = pushStatus();
   if (status !== "granted") return status;
   const reg = await navigator.serviceWorker.ready;
@@ -127,7 +128,7 @@ async function syncPush() {
 // so the first tap anywhere in the app asks; after that the device stays subscribed.
 let askedForPush = false;
 function askForPushOnce() {
-  if (askedForPush || pushStatus() !== "default") return;
+  if (askedForPush || state.me?.is_guest || pushStatus() !== "default") return;
   askedForPush = true;
   // Called synchronously inside the tap; Safari ignores the request after an await.
   Notification.requestPermission()
@@ -159,6 +160,7 @@ async function route() {
 
   if (path === "/leaderboard") {  // also readable before entering a name
     if (!state.me) state.me = await api("/api/me").catch(() => null);
+    if (state.me?.is_guest) return renderAuth({ feature: "leaderboard" });
     return renderLeaderboard();
   }
   if (path === "/tutorial") return renderTutorial();
@@ -184,7 +186,11 @@ async function route() {
   if (path === "/account") return renderAccount();
   if (path === "/new") {
     const mode = new URLSearchParams(location.search).get("mode");
+    if (state.me.is_guest && mode && mode !== "solo") return renderAuth({ feature: mode === "race" ? "race" : "team" });
     return renderSetup(MODES[mode] ? mode : "solo");
+  }
+  if (gameMatch && gameMatch[1] === "j" && state.me.is_guest) {  // guests can't join friends' games
+    return renderAuth({ invite: await api(`/api/invites/${gameMatch[2]}`).catch(() => null), feature: "join" });
   }
   if (gameMatch) return openGame(gameMatch[2].toUpperCase());
   return renderHome();
@@ -210,30 +216,76 @@ const SIGNIN_ERRORS = {
   failed: "Google sign-in didn't work. Please try again.",
 };
 
-function renderAuth({ invite = null } = {}) {
+// What a guest sees when they reach for something that needs a Google account.
+const LOCKED = {
+  daily: { title: "Daily ladder", next: "/",
+    text: "One puzzle a day, the same for everyone, ranked on the leaderboard. Sign in to play it and keep a streak." },
+  team: { title: "Team", next: "/new?mode=team",
+    text: "Take turns with a friend and win together. Sign in so your friend can join and you both get turn notifications." },
+  race: { title: "Compete", next: "/new?mode=race",
+    text: "Challenge a friend to the same puzzle. Fewest steps wins. Sign in to send a challenge." },
+  leaderboard: { title: "Leaderboards", next: "/leaderboard",
+    text: "See how you rank on today's ladder, across the week and against friends. Sign in to get on the board." },
+  join: { title: "Join a friend's game", next: "/",
+    text: "Games with friends need an account, so they know who they're playing with. Sign in to join." },
+};
+const LOCK_ICON = `<svg class="lock-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2h-1V7a5 5 0 0 0-5-5zm-3 8V7a3 3 0 1 1 6 0v3H9z"/></svg>`;
+const googleHref = (next) => `/auth/google/login?next=${encodeURIComponent(next)}`;
+
+function renderAuth({ invite = null, feature = null } = {}) {
   const problem = SIGNIN_ERRORS[new URLSearchParams(location.search).get("signin")];
+  const guest = state.me?.is_guest;
+  const lock = LOCKED[feature];
   const intro = invite?.open
     ? invite.mode === "race"
       ? `<p><b>${esc(invite.host)}</b> challenged you to a ${invite.length}-letter word ladder. Fewest steps wins.</p>`
       : `<p><b>${esc(invite.host)}</b> invited you to climb a ${invite.length}-letter word ladder together.</p>`
     : invite
       ? `<p class="muted">That game already has two players.</p>`
-      : `<p class="muted">Change one letter at a time.</p>`;
-  const next = encodeURIComponent(location.pathname === "/" ? "/" : location.pathname);
+      : lock
+        ? `<p><span class="lock-pill">${LOCK_ICON} Sign in to play</span></p><h2 style="margin:0">${lock.title}</h2><p class="muted" style="margin:0">${lock.text}</p>`
+        : `<p class="muted">Change one letter at a time.</p>`;
+  const next = invite || !lock ? (location.pathname === "/" ? "/" : location.pathname) : lock.next;
   app.innerHTML = `
-    <main class="screen center">
+    <main class="screen center auth">
       <h1 class="logo-big">${brand(true)}</h1>
       ${intro}
       ${problem ? `<p class="form-error" role="alert">${problem}</p>` : ""}
-      <a class="btn google" href="/auth/google/login?next=${next}">${GOOGLE_G}<span>Continue with Google</span></a>
-      <p class="muted small" style="margin:0">Your games follow you to any phone or browser. We never show your
-        email to other players. <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
+      <a class="btn google" href="${googleHref(next)}">${GOOGLE_G}<span>Continue with Google</span></a>
+      ${guest
+        ? `<a class="btn ghost" href="/" data-link>Keep playing solo</a>
+           <p class="muted small" style="margin:0">Your guest games come with you when you sign in.</p>`
+        : invite
+          ? ""
+          : `<button class="btn ghost" data-action="guest">Play solo as a guest</button>`}
+      <p class="muted small" style="margin:0">${guest ? "" : `Sign in and your games follow you to any phone or browser.
+        Guests can play solo games on this device. `}We never show your email to other players.
+        <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
     </main>`;
+}
+
+function lockedSheet(feature) {
+  const lock = LOCKED[feature];
+  if (!lock) return;
+  document.getElementById("locked-sheet")?.remove();
+  app.insertAdjacentHTML("beforeend", `
+    <dialog class="sheet" id="locked-sheet" aria-labelledby="locked-title">
+      <span class="lock-pill">${LOCK_ICON} Sign in to play</span>
+      <h2 id="locked-title">${lock.title}</h2>
+      <p class="muted">${lock.text}</p>
+      <a class="btn google" href="${googleHref(lock.next)}">${GOOGLE_G}<span>Continue with Google</span></a>
+      <button class="btn ghost" data-action="sheet-close">Keep playing solo</button>
+      <p class="small muted" style="margin:0;text-align:center">Your guest games come with you when you sign in.</p>
+    </dialog>`);
+  const sheet = document.getElementById("locked-sheet");
+  sheet.addEventListener("click", (ev) => { if (ev.target === sheet) sheet.close(); });  // tap outside
+  sheet.addEventListener("close", () => sheet.remove());
+  sheet.showModal();
 }
 
 function renderUsername() {
   app.innerHTML = `
-    <main class="screen center">
+    <main class="screen center auth">
       <h1 class="logo-big">${brand(true)}</h1>
       <h2>Pick a username</h2>
       <p class="muted" style="margin:0">This is what your friends and the leaderboard will see. Your Google name and email stay private.</p>
@@ -253,6 +305,7 @@ function renderUsername() {
 
 function renderAccount() {
   const m = state.me;
+  if (m.is_guest) return renderGuestAccount();
   app.innerHTML = `
     <main class="screen">
       <div class="top"><a class="icon-btn" href="/" data-link aria-label="Back">←</a><h2>Account</h2><span style="width:24px"></span></div>
@@ -279,13 +332,42 @@ function renderAccount() {
     </main>`;
 }
 
+function renderGuestAccount() {
+  app.innerHTML = `
+    <main class="screen">
+      <div class="top"><a class="icon-btn" href="/" data-link aria-label="Back">←</a><h2>Account</h2><span style="width:24px"></span></div>
+      <section class="card stack" style="flex-direction:row;align-items:center;gap:14px">
+        <span class="avatar big" aria-hidden="true">G</span>
+        <span style="min-width:0"><span class="label">Playing as</span><br><b style="font:800 1.3rem var(--display)">Guest</b>
+          <br><span class="small muted">Solo games on this device only</span></span>
+      </section>
+      <section class="card stack">
+        <b style="font:800 1rem var(--display)">Sign in to unlock everything</b>
+        <ul class="locked-list">
+          <li>${LOCK_ICON} Daily ladder and streaks</li>
+          <li>${LOCK_ICON} Team and Compete games with friends</li>
+          <li>${LOCK_ICON} Leaderboards</li>
+          <li>${LOCK_ICON} Turn notifications</li>
+          <li>${LOCK_ICON} Your games on every device</li>
+        </ul>
+        <a class="btn google" href="${googleHref("/")}">${GOOGLE_G}<span>Continue with Google</span></a>
+        <p class="small muted" style="margin:0">Your solo games come with you when you sign in. Guest games are deleted after 30 days without play.</p>
+      </section>
+      <div style="margin-top:auto" class="stack">
+        <button class="btn ghost danger-text" data-action="logout">Leave guest mode</button>
+        <p class="small muted" style="margin:0;text-align:center"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
+      </div>
+    </main>`;
+}
+
 // ---------- home ----------
 
 async function renderHome() {
   app.innerHTML = `<main class="screen"><div class="top">${brand()}</div></main>`;
   let games = { active: [], finished: [] };
+  const guest = state.me.is_guest;
   try {
-    [games, state.daily] = await Promise.all([api("/api/games"), api("/api/daily")]);
+    [games, state.daily] = await Promise.all([api("/api/games"), guest ? null : api("/api/daily")]);
   } catch (e) {
     toast(e.message);
   }
@@ -315,27 +397,40 @@ async function renderHome() {
       <div class="top">
         ${brand()}
         <span class="top-actions">
-          <a class="trophy" href="/leaderboard" data-link aria-label="Leaderboard" title="Leaderboard">🏆</a>
+          ${guest
+            ? `<button class="trophy locked" data-action="locked" data-feature="leaderboard" aria-label="Leaderboard (sign in to see it)" title="Sign in to see the leaderboard">🏆<span class="lock-badge">${LOCK_ICON}</span></button>`
+            : `<a class="trophy" href="/leaderboard" data-link aria-label="Leaderboard" title="Leaderboard">🏆</a>`}
           <a class="avatar" href="/account" data-link aria-label="Your account (${esc(state.me.name)})">${esc([...state.me.name][0]?.toUpperCase() ?? "?")}</a>
         </span>
       </div>
+      ${guest ? `
+      <div class="banner guest-banner">
+        <span><b>Playing as a guest</b><br><span class="small">Solo games only. Sign in to unlock the rest and keep your games.</span></span>
+        <a class="btn google slim" href="${googleHref("/")}">${GOOGLE_G}<span>Sign in</span></a>
+      </div>` : ""}
       <section class="modes-grid" aria-label="Ways to play">
-        ${dailyCard()}
+        ${guest ? lockedBlock("daily", "D", "Daily", "Today's puzzle for everyone") : dailyCard()}
         <a class="blk solo" data-l="S" href="/new?mode=solo" data-link>
           <span class="lab"></span><b>Solo</b><span>Your own pace, no clock</span><span class="go">Start →</span>
         </a>
+        ${guest ? lockedBlock("team", "T", "Team", "Take turns, win together") : `
         <a class="blk team" data-l="T" href="/new?mode=team" data-link>
           <span class="lab"></span><b>Team</b><span>Take turns, win together</span><span class="go">Invite →</span>
-        </a>
+        </a>`}
+        ${guest ? lockedBlock("race", "C", "Compete", "Same puzzle, fewest steps", "compete") : `
         <a class="blk compete" data-l="C" href="/new?mode=race" data-link>
           <span class="lab"></span><b>Compete</b><span>Same puzzle, fewest steps</span><span class="go">Challenge →</span>
-        </a>
+        </a>`}
       </section>
       <a class="howrow" href="/help" data-link><span>New here? <b>How to play</b></span><span aria-hidden="true">→</span></a>
+      ${guest ? `
+      <button class="locked-row" data-action="locked" data-feature="join">
+        <span>${LOCK_ICON} Join a friend's game with a code</span><span class="lock-pill">Sign in</span>
+      </button>` : `
       <form class="row" data-form="join-code">
         <input class="input code-input" id="join-code" name="code" aria-label="Game code" maxlength="5" placeholder="CODE" autocomplete="off" autocapitalize="characters" style="flex:2">
         <button class="btn ghost" type="submit">Join</button>
-      </form>
+      </form>`}
       ${install}
       ${installHint()}
       <section class="stack">
@@ -412,8 +507,8 @@ function drawSetup() {
         </button>
       </form>
       <p class="small muted" style="margin:0;text-align:center">
-        Dictionary: ${state.me.allow_profanity ? "unfiltered (profanity allowed)" : "family-friendly"} ·
-        <a href="/account" data-link>Change in Account</a>
+        Dictionary: ${state.me.allow_profanity ? "unfiltered (profanity allowed)" : "family-friendly"}${state.me.is_guest ? ""
+          : ` · <a href="/account" data-link>Change in Account</a>`}
       </p>
     </main>`;
   drawSetupStatus();
@@ -542,6 +637,9 @@ async function openGame(code) {
   try {
     state.game = await api(`/api/games/${code}`);
   } catch (e) {
+    if (e.status === 403 && state.me?.is_guest) {
+      return renderAuth({ invite: await api(`/api/invites/${code}`).catch(() => null), feature: "join" });
+    }
     return renderError(e.message);
   }
   if (location.pathname.startsWith("/j/") && state.game.my_seat) history.replaceState(null, "", `/g/${code}`);
@@ -887,6 +985,15 @@ function brand(big = false) {
   return `<span class="brand${big ? " big" : ""}" aria-label="Word Ladder">
     <span class="brand-tiles" aria-hidden="true"><i>W</i><i class="hit">O</i><i>R</i><i>D</i></span>
     <span class="brand-word" aria-hidden="true">Ladder</span></span>`;
+}
+
+// A mode a guest can't use yet: greyed out, with a lock, and tapping it explains why.
+function lockedBlock(feature, letter, title, blurb, cls = feature) {
+  return `
+    <button class="blk ${cls} locked" data-l="${letter}" data-action="locked" data-feature="${feature}"
+      aria-label="${title}: sign in with Google to play">
+      <span class="lab">${LOCK_ICON} Sign in to play</span><b>${title}</b><span>${blurb}</span><span class="go">Sign in →</span>
+    </button>`;
 }
 
 // The Daily block in the home grid; what it says depends on whether you've played today.
@@ -1290,7 +1397,7 @@ function renderHelp() {
       <section class="stack">
         <h3>Notifications</h3>
         <p class="small" style="margin:0" id="push-state">${pushCheckText()}</p>
-        ${canTest && state.me ? `<button class="btn quiet" data-action="push-test">Send me a test notification</button>` : ""}
+        ${canTest && state.me && !state.me.is_guest ? `<button class="btn quiet" data-action="push-test">Send me a test notification</button>` : ""}
         <p class="small muted" style="margin:0" id="push-result"></p>
       </section>
       <a class="btn ghost" href="${esc(back)}" data-link>Back to the game</a>
@@ -1426,7 +1533,26 @@ function drawResult(g) {
 
 let giveUpArmed = null;
 const actions = {
+  async guest(el) {
+    el.disabled = true;
+    try {
+      state.me = await api("/api/guest", { method: "POST" });
+      go("/", { replace: true });
+    } catch (e) {
+      toast(e.message);
+      el.disabled = false;
+    }
+  },
+  locked(el) { lockedSheet(el.dataset.feature); },
+  "sheet-close"() { document.getElementById("locked-sheet")?.close(); },
   async logout(el) {
+    if (state.me?.is_guest && giveUpArmed !== el) {  // leaving deletes the guest's games: confirm first
+      giveUpArmed = el;
+      el.textContent = "Tap again: your guest games will be deleted";
+      setTimeout(() => { if (giveUpArmed === el) { giveUpArmed = null; el.textContent = "Leave guest mode"; } }, 4000);
+      return;
+    }
+    giveUpArmed = null;
     el.disabled = true;
     try {  // this device should stop getting notifications for this account
       const sub = await navigator.serviceWorker?.ready.then((r) => r.pushManager?.getSubscription());

@@ -29,7 +29,8 @@ class Base(DeclarativeBase):
 
 
 class Player(Base):
-    """An account, signed in with Google. The username is what everyone else sees."""
+    """An account, signed in with Google, or a guest who only plays solo. The username is what everyone
+    else sees."""
 
     __tablename__ = "players"
 
@@ -39,6 +40,7 @@ class Player(Base):
     name: Mapped[str | None] = mapped_column(String(20))  # username as typed; empty until chosen
     name_key: Mapped[str | None] = mapped_column(String(20), unique=True, index=True)  # lowercase, for uniqueness
     allow_profanity: Mapped[bool | None] = mapped_column(default=False)  # new games use the full dictionary
+    is_guest: Mapped[bool | None] = mapped_column(default=False)  # no Google account: solo games only
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
