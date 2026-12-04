@@ -209,6 +209,7 @@ h1, h2, h3 { font-family: var(--display); line-height: 1.15; margin: 0; text-wra
 .stack { display: flex; flex-direction: column; gap: 10px; }
 .row { display: flex; gap: 10px; }
 .row > * { flex: 1; min-width: 0; }
+.row > .switch { flex: none; }  /* keep the toggle its own size; .row > * would stretch it */
 .input { width: 100%; min-width: 0; }
 
 /* forms */
